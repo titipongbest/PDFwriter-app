@@ -12,7 +12,7 @@ import android.view.ViewGroup
 class SpreadView(context: Context) : ViewGroup(context) {
 
     val pages: List<PdfPageView> = listOf(PdfPageView(context), PdfPageView(context))
-    private val gap = (6 * resources.displayMetrics.density).toInt()
+    private val gap = (2 * resources.displayMetrics.density).toInt().coerceAtLeast(1)
     private val widths = IntArray(2)
     private var pageHeight = 0
 
