@@ -43,6 +43,7 @@ class PageAdapter(
 
     /** Renders the next pages ahead of time, so turning the page shows them at once. */
     private var prefetchJob: Job? = null
+    private var tileJob: Job? = null
 
     init {
         // A page whose real size differs from the estimate gets laid out again.
@@ -172,20 +173,26 @@ class PageAdapter(
                 val t0 = com.titipong.pdfwriter.Perf.now()
                 val base = v.renderWidth().coerceAtLeast(v.width)
                 val target = (base * renderScale).toInt()
+                val aspect = doc.aspects[page]
+                val safeBase = PdfDocumentRenderer.safeWidth(base, aspect)
+                val safeTarget = PdfDocumentRenderer.safeWidth(target, aspect)
                 com.titipong.pdfwriter.Perf.log("start p=$page base=$base target=$target shown=${v.bitmap?.width ?: 0}")
                 // First show a sharp image already made (memory / disk) if the one on screen is only
                 // a small preview, then render a sharper one if zoomed in.
                 val shown = v.bitmap
-                if (shown == null || shown.width < base * 0.9f) {
+                if (shown == null || shown.width < safeBase * 0.9f) {
                     val quick = try { doc.quick(page, base) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) { null }
                     com.titipong.pdfwriter.Perf.log("quick p=$page ${if (quick != null) "hit w=${quick.width}" else "miss"} ${com.titipong.pdfwriter.Perf.now() - t0}ms")
                     if (quick != null && v.pageIndex == page) {
                         v.bitmap = quick
-                        if (quick.width >= target * 0.9f) {
+                        if (quick.width >= safeTarget * 0.9f) {
                             prefetchAfter(page, target)
                             return@launch
                         }
                     }
+                } else if (shown.width >= safeTarget * 0.9f) {
+                    prefetchAfter(page, target)
+                    return@launch
                 }
                 // Not saved yet: render it, unless the page is only flying past (fast scrolling).
                 kotlinx.coroutines.delay(60)
@@ -216,6 +223,59 @@ class PageAdapter(
         if (v.width > 0) go(v) else v.doOnLayout(go)
     }
 
+    /**
+     * Renders crisp high-resolution viewport tiles for visible pages whenever zoomed resolution
+     * exceeds the whole-page bitmap cap (especially tall narrow pages zoomed to fill the screen).
+     */
+    fun updateTiles(rv: ZoomRecyclerView) {
+        tileJob?.cancel()
+        tileJob = scope.launch {
+            kotlinx.coroutines.delay(80)
+            for (i in 0 until rv.childCount) {
+                val holder = rv.getChildViewHolder(rv.getChildAt(i)) as? Holder ?: continue
+                for (slot in 0 until holder.spread.count) {
+                    val pv = holder.spread.pages[slot]
+                    val page = pv.pageIndex
+                    if (page !in 0 until doc.pageCount || pv.width <= 0) continue
+                    val aspect = doc.aspects[page]
+                    val base = pv.renderWidth().coerceAtLeast(pv.width)
+                    val desiredFull = (base * rv.scale).toInt().coerceAtMost(MAX_TILE_FULL_WIDTH)
+                    val safeCap = PdfDocumentRenderer.safeWidth(desiredFull, aspect)
+                    if (desiredFull <= safeCap * 1.15f) {
+                        pv.setTile(null, null, 0)
+                        continue
+                    }
+                    val vis = pv.visiblePageRegion(rv) ?: continue
+                    if (pv.coversRegion(vis, desiredFull)) continue
+                    val padX = vis.width() * 0.35f
+                    val padY = vis.height() * 0.5f
+                    val padded = RectF(
+                        (vis.left - padX).coerceAtLeast(0f),
+                        (vis.top - padY).coerceAtLeast(0f),
+                        (vis.right + padX).coerceAtMost(1f),
+                        (vis.bottom + padY).coerceAtMost(aspect)
+                    )
+                    val bmp = try {
+                        doc.renderRegion(page, padded, desiredFull)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    if (bmp != null && pv.pageIndex == page) {
+                        pv.setTile(bmp, padded, desiredFull)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        super.onDetachedFromRecyclerView(recyclerView)
+        prefetchJob?.cancel()
+        tileJob?.cancel()
+    }
+
     override fun onViewRecycled(holder: Holder) {
         com.titipong.pdfwriter.Perf.log("recycle p=${holder.spread.pages[0].pageIndex}")
         holder.jobs.forEachIndexed { i, job ->
@@ -231,6 +291,7 @@ class PageAdapter(
         const val SEARCH_PAYLOAD = "search"
         const val ASPECT_PAYLOAD = "aspect"
         private const val RENDER_ATTEMPTS = 5
+        private const val MAX_TILE_FULL_WIDTH = 12000
 
         fun buildSpreads(count: Int, layout: PageLayout): List<IntArray> {
             val out = ArrayList<IntArray>()
