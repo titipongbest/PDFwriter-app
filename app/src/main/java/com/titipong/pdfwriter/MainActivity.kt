@@ -356,9 +356,14 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 updatePageIndicator()
                 if (barAnchor != null) positionBar()
+                if (binding.recycler.scale > 1.01f) adapter?.updateTiles(binding.recycler)
             }
         })
         binding.recycler.onZoomSettled = { scale -> onZoomSettled(scale) }
+        binding.recycler.onPanChanged = {
+            if (barAnchor != null) positionBar()
+            if (binding.recycler.scale > 1.01f) adapter?.updateTiles(binding.recycler)
+        }
         binding.recycler.onSingleTap = { onPageSingleTap() }
         binding.recycler.fingerDrawing = { fingerDraw && !interactionView && toolActive }
         binding.pageScrubber.onScrub = { page, _ -> scrubToPage(page) }
@@ -802,6 +807,7 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         val first = lm.findFirstVisibleItemPosition()
         val last = lm.findLastVisibleItemPosition()
         if (first >= 0 && last >= first) a.notifyItemRangeChanged(first, last - first + 1, PageAdapter.RERENDER_PAYLOAD)
+        a.updateTiles(binding.recycler)
     }
 
     // ================================================================ Host
@@ -3930,8 +3936,10 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             loadHandler.postDelayed(loadTick, 100)
             return
         }
-        val target = (pv.renderWidth().coerceAtLeast(pv.width) * a.renderScale).toInt()
-            .coerceIn(300, PdfDocumentRenderer.MAX_WIDTH)
+        val target = PdfDocumentRenderer.safeWidth(
+            (pv.renderWidth().coerceAtLeast(pv.width) * a.renderScale).toInt(),
+            doc.aspects[page]
+        )
         val bmp = pv.bitmap
         val sharp = bmp != null && !bmp.isRecycled && bmp.width >= target * 0.88f
         if (sharp) {

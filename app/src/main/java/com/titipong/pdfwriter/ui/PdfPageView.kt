@@ -144,6 +144,30 @@ class PdfPageView(context: Context) : View(context) {
             invalidate()
         }
 
+    /** Crisp high-resolution viewport tile drawn over [bitmap] when zoomed or on tall narrow pages. */
+    private var tileBitmap: Bitmap? = null
+    private var tileRect: RectF? = null
+    private var tileFullWidth = 0
+
+    fun setTile(bmp: Bitmap?, rect: RectF?, fullWidth: Int) {
+        if (tileBitmap === bmp && bmp == null) return
+        tileBitmap = bmp
+        tileRect = rect?.let { RectF(it) }
+        tileFullWidth = if (bmp != null) fullWidth else 0
+        invalidate()
+    }
+
+    fun coversRegion(need: RectF, desiredFullWidth: Int): Boolean {
+        val bmp = tileBitmap ?: return false
+        val r = tileRect ?: return false
+        if (bmp.isRecycled) return false
+        if (tileFullWidth < desiredFullWidth * 0.85f) return false
+        return r.left <= need.left + 0.002f &&
+            r.top <= need.top + 0.002f &&
+            r.right >= need.right - 0.002f &&
+            r.bottom >= need.bottom - 0.002f
+    }
+
     /** Called (at most every 1.5 s) when this page is drawn without its image, so it can be re-rendered. */
     var onNeedBitmap: (() -> Unit)? = null
     private var lastNeedRequest = 0L
@@ -329,6 +353,9 @@ class PdfPageView(context: Context) : View(context) {
         matrixDirty = true
         inkDirty = true
         hlDirty = true
+        tileBitmap = null
+        tileRect = null
+        tileFullWidth = 0
         requestLayout()
         invalidate()
     }
@@ -350,6 +377,9 @@ class PdfPageView(context: Context) : View(context) {
         hlCache = null
         hlDirty = true
         hlDirtyRect = null
+        tileBitmap = null
+        tileRect = null
+        tileFullWidth = 0
         bitmap = null
         annotations = null
         active = null
@@ -364,6 +394,9 @@ class PdfPageView(context: Context) : View(context) {
         inkDirtyRect = null
         hlDirty = true
         hlDirtyRect = null
+        tileBitmap = null
+        tileRect = null
+        tileFullWidth = 0
         bitmap = null
         annotations = null
         active = null
@@ -384,6 +417,9 @@ class PdfPageView(context: Context) : View(context) {
         matrixDirty = true
         inkDirty = true
         hlDirty = true
+        tileBitmap = null
+        tileRect = null
+        tileFullWidth = 0
     }
 
     private fun ensureMatrix() {
@@ -456,6 +492,39 @@ class PdfPageView(context: Context) : View(context) {
         return pageScale.toInt()
     }
 
+    /** Visible portion of this page in normalized page coordinates (x in 0..1, y in 0..pageAspect), or null if off-screen. */
+    fun visiblePageRegion(rv: ZoomRecyclerView): RectF? {
+        ensureMatrix()
+        if (pageScale <= 0f || width <= 0 || height <= 0 || rv.width <= 0 || rv.height <= 0) return null
+        val sv = parent as? View ?: return null
+        val offsetX = (sv.left + left).toFloat()
+        val offsetY = (sv.top + top).toFloat()
+        val invScale = 1f / rv.scale
+        val vx0 = (-rv.panX) * invScale - offsetX
+        val vy0 = (-rv.panY) * invScale - offsetY
+        val vx1 = (rv.width - rv.panX) * invScale - offsetX
+        val vy1 = (rv.height - rv.panY) * invScale - offsetY
+        val corners = floatArrayOf(vx0, vy0, vx1, vy0, vx0, vy1, vx1, vy1)
+        toPage.mapPoints(corners)
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (i in 0 until 8 step 2) {
+            val nx = corners[i] / pageScale
+            val ny = corners[i + 1] / pageScale
+            if (nx < minX) minX = nx
+            if (nx > maxX) maxX = nx
+            if (ny < minY) minY = ny
+            if (ny > maxY) maxY = ny
+        }
+        val l = minX.coerceIn(0f, 1f)
+        val t = minY.coerceIn(0f, pageAspect)
+        val r = maxX.coerceIn(0f, 1f)
+        val b = maxY.coerceIn(0f, pageAspect)
+        return if (r - l > 1e-4f && b - t > 1e-4f) RectF(l, t, r, b) else null
+    }
+
     private fun zoomScale(): Float {
         var p = parent
         repeat(3) {
@@ -476,7 +545,8 @@ class PdfPageView(context: Context) : View(context) {
         canvas.concat(toView)
         val bmp = bitmap
         // Self-healing: drawn without its image, or only with a small blurry preview.
-        val needsSharp = bmp == null || bmp.isRecycled || bmp.width < minOf(s, 2800f) * 0.85f
+        val safeW = com.titipong.pdfwriter.pdf.PdfDocumentRenderer.safeWidth(s.toInt(), pageAspect)
+        val needsSharp = bmp == null || bmp.isRecycled || bmp.width < safeW * 0.85f
         if (needsSharp && pageIndex >= 0 && onNeedBitmap != null) {
             val now = android.os.SystemClock.uptimeMillis()
             if (now - lastNeedRequest > 700) {
@@ -490,6 +560,13 @@ class PdfPageView(context: Context) : View(context) {
             dst.set(0f, 0f, s, pageAspect * s)
             bitmapPaint.colorFilter = lk.pageFilter
             canvas.drawBitmap(bmp, null, dst, bitmapPaint)
+        }
+        val tb = tileBitmap
+        val tr = tileRect
+        if (tb != null && !tb.isRecycled && tr != null) {
+            dst.set(tr.left * s, tr.top * s, tr.right * s, tr.bottom * s)
+            bitmapPaint.colorFilter = lk.pageFilter
+            canvas.drawBitmap(tb, null, dst, bitmapPaint)
         }
         val hlFilter = if (isDarkPaper(lk.paper)) null else lk.inkFilter
         val a = annotations

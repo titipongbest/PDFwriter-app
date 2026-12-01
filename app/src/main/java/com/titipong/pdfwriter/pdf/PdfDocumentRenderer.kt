@@ -281,7 +281,8 @@ class PdfDocumentRenderer private constructor(
 
     /** True when [index] is ready at [width] without rendering (in memory or on disk). */
     fun isReady(index: Int, width: Int): Boolean {
-        val w = width.coerceIn(300, MAX_WIDTH)
+        if (index !in 0 until pageCount) return false
+        val w = safeWidth(width, aspects[index])
         val c = cache.get(index)
         if (c != null && c.width >= w * FIT) return true
         return diskWidth(index) >= w * FIT
@@ -294,7 +295,7 @@ class PdfDocumentRenderer private constructor(
     // Runs on its own (I/O) threads, never waiting behind a page being rendered.
     suspend fun quick(index: Int, minWidth: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (closed || index !in 0 until pageCount) return@withContext null
-        val w = minWidth.coerceIn(300, MAX_WIDTH)
+        val w = safeWidth(minWidth, aspects[index])
         val cached = cache.get(index)
         if (cached != null && cached.width >= w * FIT) return@withContext cached
         loadFromDisk(index, w)?.also {
@@ -306,7 +307,7 @@ class PdfDocumentRenderer private constructor(
     suspend fun render(index: Int, targetWidth: Int, urgent: Boolean = true): Bitmap? {
         // A saved image is read right away on I/O threads, without queueing for the renderer.
         if (closed || index !in 0 until pageCount) return null
-        val want = targetWidth.coerceIn(300, MAX_WIDTH)
+        val want = safeWidth(targetWidth, aspects[index])
         cache.get(index)?.let { if (it.width >= want * FIT) return it }
         val d0 = com.titipong.pdfwriter.Perf.now()
         withContext(Dispatchers.IO) { loadFromDisk(index, want) }.also {
@@ -324,10 +325,10 @@ class PdfDocumentRenderer private constructor(
         return withContext((if (urgent) lanes.urgent else lanes.background) + PageKey(index)) {
         if (closed || index !in 0 until pageCount) return@withContext null
         com.titipong.pdfwriter.Perf.log("engine-begin p=$index urgent=$urgent waited=${com.titipong.pdfwriter.Perf.now() - q}ms focus=${lanes.focus}")
-        val w = targetWidth.coerceIn(300, MAX_WIDTH)
+        val wantBefore = safeWidth(targetWidth, aspects[index])
         val cached = cache.get(index)
-        if (cached != null && cached.width >= w * FIT) return@withContext cached
-        loadFromDisk(index, w)?.let {
+        if (cached != null && cached.width >= wantBefore * FIT) return@withContext cached
+        loadFromDisk(index, wantBefore)?.let {
             cache.put(index, it)
             keepPreview(index, it)
             return@withContext it
@@ -335,6 +336,7 @@ class PdfDocumentRenderer private constructor(
         val page = renderer.openPage(index)
         try {
             learnAspect(index, page)
+            val w = safeWidth(targetWidth, aspects[index])
             val h = (w * aspects[index]).toInt().coerceAtLeast(1)
             val bmp = try {
                 Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -354,6 +356,65 @@ class PdfDocumentRenderer private constructor(
         } finally {
             page.close()
         }
+        }
+    }
+
+    /**
+     * Renders a crisp sub-region ([normRect] in normalized page coords: x in 0..1, y in 0..aspect)
+     * at virtual full-page width [fullPageWidth], safely capped for memory and GPU texture limits.
+     * Used for zoomed and tall-narrow pages so text stays razor-sharp without allocating giant bitmaps.
+     */
+    suspend fun renderRegion(index: Int, normRect: RectF, fullPageWidth: Int): Bitmap? {
+        if (closed || index !in 0 until pageCount) return null
+        return withContext(lanes.urgent + PageKey(index)) {
+            if (closed || index !in 0 until pageCount) return@withContext null
+            val page = renderer.openPage(index)
+            try {
+                learnAspect(index, page)
+                val aspect = aspects[index].coerceAtLeast(0.01f)
+                val l = normRect.left.coerceIn(0f, 1f)
+                val t = normRect.top.coerceIn(0f, aspect)
+                val r = normRect.right.coerceIn(l, 1f)
+                val b = normRect.bottom.coerceIn(t, aspect)
+                val nw = r - l
+                val nh = b - t
+                if (nw <= 1e-4f || nh <= 1e-4f) return@withContext null
+
+                val fw = fullPageWidth.coerceAtLeast(300).toFloat()
+                var tileW = (nw * fw).toInt().coerceAtLeast(1)
+                var tileH = (nh * fw).toInt().coerceAtLeast(1)
+                val sideScale = minOf(
+                    MAX_TILE_SIDE.toFloat() / tileW,
+                    MAX_TILE_SIDE.toFloat() / tileH,
+                    1f
+                )
+                val pixScale = kotlin.math.sqrt(MAX_TILE_PIXELS.toDouble() / (tileW.toDouble() * tileH)).toFloat().coerceAtMost(1f)
+                val k = minOf(sideScale, pixScale)
+                if (k < 1f) {
+                    tileW = (tileW * k).toInt().coerceAtLeast(1)
+                    tileH = (tileH * k).toInt().coerceAtLeast(1)
+                }
+
+                val bmp = try {
+                    Bitmap.createBitmap(tileW, tileH, Bitmap.Config.ARGB_8888)
+                } catch (oom: OutOfMemoryError) {
+                    cache.trimToSize(MEMORY_CACHE / 4)
+                    return@withContext null
+                }
+                bmp.eraseColor(Color.WHITE)
+                val ptLeft = l * page.width
+                val ptTop = (t / aspect) * page.height
+                val ptW = (nw * page.width).coerceAtLeast(0.01f)
+                val ptH = ((nh / aspect) * page.height).coerceAtLeast(0.01f)
+                val m = android.graphics.Matrix().apply {
+                    setTranslate(-ptLeft, -ptTop)
+                    postScale(tileW / ptW, tileH / ptH)
+                }
+                page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
+            } finally {
+                page.close()
+            }
         }
     }
 
@@ -547,6 +608,20 @@ class PdfDocumentRenderer private constructor(
 
     companion object {
         const val MAX_WIDTH = 2800
+        const val MAX_HEIGHT = 4096
+        private const val MAX_PIXELS = 12_000_000L
+        private const val MAX_TILE_SIDE = 3072
+        private const val MAX_TILE_PIXELS = 6_000_000L
+
+        /** Largest whole-page bitmap width safe for memory and GPU texture limits on a page with [aspect]. */
+        fun safeWidth(targetWidth: Int, aspect: Float): Int {
+            val a = aspect.coerceAtLeast(0.01f)
+            val byHeight = (MAX_HEIGHT / a).toInt().coerceAtLeast(64)
+            val byPixels = kotlin.math.sqrt(MAX_PIXELS.toDouble() / a).toInt().coerceAtLeast(64)
+            val cap = minOf(MAX_WIDTH, byHeight, byPixels)
+            val floor = minOf(300, cap)
+            return targetWidth.coerceIn(floor, cap)
+        }
 
         /** Fast identity stamp of all items on [a]; changes whenever any stroke/highlight/note/image is edited. */
         fun annotStamp(a: com.titipong.pdfwriter.model.PageAnnotations): Long {
