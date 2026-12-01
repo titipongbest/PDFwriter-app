@@ -86,7 +86,7 @@ class PageAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val view = SpreadView(parent.context)
-        val gap = (12 * parent.resources.displayMetrics.density).toInt()
+        val gap = (2 * parent.resources.displayMetrics.density).toInt().coerceAtLeast(1)
         view.layoutParams = if (config.vertical) {
             RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { bottomMargin = gap }
