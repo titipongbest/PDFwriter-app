@@ -75,6 +75,10 @@ class PdfPageView(context: Context) : View(context) {
         val eraserWidth: Float get() = strokeWidth
         fun annotationsFor(page: Int): PageAnnotations
         fun onItemAdded(page: Int, item: Any)
+        /** False when a finished pen / highlighter stroke must not be kept (read-only file). */
+        fun canCommitInk(): Boolean = true
+        /** A finished stroke was dropped because the file cannot store it. */
+        fun onInkRejected() {}
         fun onItemsErased(page: Int)
         fun requestText(page: Int, x: Float, y: Float)
         fun isBookmarked(page: Int): Boolean
@@ -1810,6 +1814,12 @@ class PdfPageView(context: Context) : View(context) {
             pendingInk.add(s)
             invalidate()
             h.onHandwritingStroke(this, pageIndex, s)
+            return
+        }
+        // Read-only: the stroke never enters the page, so it cannot linger in the app copy.
+        if (!h.canCommitInk()) {
+            invalidate()
+            h.onInkRejected()
             return
         }
         refineStroke(s, h)

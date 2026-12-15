@@ -81,6 +81,7 @@ import java.io.File
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.IdentityHashMap
 import java.util.Locale
 
 class MainActivity : AppCompatActivity(), PdfPageView.Host {
@@ -118,6 +119,11 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
     /** Tapping the selected tool again puts it away (no tool: the S Pen scrolls). */
     private var toolOn = true
     override val toolActive: Boolean get() = toolOn
+    /** Ink is only kept when it can be written into the PDF. A read-only file drops the stroke. */
+    override fun canCommitInk(): Boolean = pdfWritable
+    override fun onInkRejected() {
+        setStatus(R.string.stroke_not_saved)
+    }
     private var eraserPixel = false
     override val inkSmoothing: Boolean get() = SettingsDialog.isOn(prefs, SettingsDialog.INK_SMOOTHING)
     override val highlighterStraighten: Boolean
@@ -148,6 +154,11 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
     private var bookmarks: MutableList<Bookmark> = mutableListOf()
     private var outline: List<OutlineEntry> = emptyList()
     private val history = ArrayDeque<Pair<Int, Any>>()
+    /**
+     * Pen / highlighter strokes drawn this session that are not in the PDF yet.
+     * Keys are the stroke objects themselves (identity), value is the page index.
+     */
+    private val unsavedInk = IdentityHashMap<InkStroke, Int>()
 
     // Saving: an in-app copy right away, the PDF file itself a moment later.
     private var dirty = false
@@ -822,6 +833,13 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         hits.getOrNull(hitIndex)?.takeIf { it.page == page }?.rects
 
     override fun onItemAdded(page: Int, item: Any) {
+        if (item is InkStroke && !pdfWritable) {
+            pages[page]?.strokes?.remove(item)
+            adapter?.notifyPage(page, PageAdapter.INK_PAYLOAD)
+            setStatus(R.string.stroke_not_saved)
+            return
+        }
+        if (item is InkStroke) unsavedInk[item] = page
         history.addLast(page to item)
         if (history.size > MAX_HISTORY) history.removeFirst()
         markDirty()
@@ -1394,6 +1412,7 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             pages = newPages
             bookmarks = newBookmarks
             history.clear()
+            unsavedInk.clear()
             cropCache.remove(key)
             readingTexts = null
             clearSearch(resetIndex = true)
@@ -1437,7 +1456,7 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             R.string.saved_in_pdf -> "✓"
             R.string.saved_in_app -> "✓ App"
             R.string.saving -> "…"
-            R.string.save_failed -> "⚠"
+            R.string.save_failed, R.string.stroke_not_saved, R.string.stroke_discarded_save -> "⚠"
             else -> null
         }
         if (short != null) binding.tvSaveState.text = short else binding.tvSaveState.setText(resId)
@@ -1603,9 +1622,13 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             }
             if (!ok) {
                 if (pdfSavedVersion == version) pdfSavedVersion = -1
-                setStatus(R.string.save_pdf_failed)
+                // The file does not have these strokes. Drop the ones from this attempt so they
+                // are not left on the page or in the in-app copy.
+                val dropped = !isDestroyed && docKey == key && dropFailedInk(snap)
+                setStatus(if (dropped) R.string.stroke_discarded_save else R.string.save_pdf_failed)
                 return@launch
             }
+            if (!isDestroyed && docKey == key) forgetSavedInk(snap)
             // The file now matches our private copy + ink: a later reopen may reuse them.
             withContext(Dispatchers.IO) { sourceMeta(dest) }?.let {
                 prefs.edit().putString("meta_$key", it)
@@ -1621,6 +1644,43 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
                 setStatus(R.string.saved_in_pdf)
             }
         }
+    }
+
+    /** Strokes from [snap] made it into the PDF, so they are no longer pending. */
+    private fun forgetSavedInk(snap: Map<Int, PageAnnotations>) {
+        for (pa in snap.values) for (s in pa.strokes) unsavedInk.remove(s)
+        if (unsavedInk.isEmpty()) return
+        val live = IdentityHashMap<InkStroke, Boolean>()
+        for (pa in pages.values) for (s in pa.strokes) live[s] = true
+        val it = unsavedInk.keys.iterator()
+        while (it.hasNext()) if (!live.containsKey(it.next())) it.remove()
+    }
+
+    /**
+     * Removes pen / highlighter strokes that this save tried to write and failed.
+     * Also rewrites the in-app copy so they do not come back the next time the file is opened.
+     * @return true if a stroke was actually taken off the page.
+     */
+    private fun dropFailedInk(snap: Map<Int, PageAnnotations>): Boolean {
+        val doomed = IdentityHashMap<InkStroke, Boolean>()
+        for (pa in snap.values) for (s in pa.strokes) if (unsavedInk.containsKey(s)) doomed[s] = true
+        if (doomed.isEmpty()) return false
+        val touched = HashSet<Int>()
+        for ((page, pa) in pages) {
+            if (pa.strokes.removeAll { doomed.containsKey(it) }) touched.add(page)
+        }
+        for (s in ArrayList(doomed.keys)) unsavedInk.remove(s)
+        val hist = history.iterator()
+        while (hist.hasNext()) {
+            val item = hist.next().second
+            if (item is InkStroke && doomed.containsKey(item)) hist.remove()
+        }
+        tappedStroke?.second?.let { if (doomed.containsKey(it)) clearSelection() }
+        touched.forEach { adapter?.notifyPage(it, PageAdapter.INK_PAYLOAD) }
+        if (touched.isEmpty()) return false
+        dirty = true
+        saveNow()
+        return true
     }
 
     // ================================================================ print
@@ -2091,6 +2151,7 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             bookmarks = opened.bookmarks
             outline = opened.outline
             history.clear()
+            unsavedInk.clear()
             dirty = false
             changeVersion = 0
             pdfSavedVersion = 0
@@ -2512,6 +2573,7 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         bookmarks = mutableListOf()
         outline = emptyList()
         history.clear()
+        unsavedInk.clear()
         binding.emptyView.visibility = View.VISIBLE
         supportActionBar?.title = getString(R.string.app_name)
         supportActionBar?.subtitle = null
@@ -2947,7 +3009,12 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         lifecycleScope.launch {
             val note = recognizeToNote(strokes)
             if (note == null) {
-                // Not understood: keep the writing as ink so nothing is lost.
+                // Not understood. On a read-only file, do not keep the ink at all.
+                if (!pdfWritable) {
+                    view.invalidate()
+                    setStatus(R.string.stroke_not_saved)
+                    return@launch
+                }
                 val pa = annotationsFor(page)
                 strokes.forEach { pa.strokes.add(it); onItemAdded(page, it) }
             } else {

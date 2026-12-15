@@ -33,6 +33,8 @@
     <string name="read_only_file">Read-only file · use Export</string>
     <string name="save_failed">Couldn\'t save</string>
     <string name="save_pdf_failed">Couldn\'t save to PDF (your ink is kept in the app)</string>
+    <string name="stroke_not_saved">Read-only file — that stroke was not kept</string>
+    <string name="stroke_discarded_save">Couldn\'t save to the PDF — that stroke was removed</string>
     <string name="loading">Opening…</string>
     <string name="page_loading">Loading page %1$d…</string>
     <string name="export">Export…</string>
