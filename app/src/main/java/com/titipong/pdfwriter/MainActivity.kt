@@ -2073,8 +2073,8 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
             )?.use { c ->
                 if (!c.moveToFirst() || c.isNull(0)) return null
                 val flags = c.getInt(0)
-                if (flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT != 0) return false
-                flags and DocumentsContract.Document.FLAG_SUPPORTS_WRITE != 0
+                if ((flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0) return false
+                (flags and DocumentsContract.Document.FLAG_SUPPORTS_WRITE) != 0
             }
         } catch (e: Exception) {
             null
