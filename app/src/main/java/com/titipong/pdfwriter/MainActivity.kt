@@ -2026,11 +2026,70 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         }
     }
 
-    private fun canWrite(uri: Uri): Boolean = try {
-        contentResolver.openFileDescriptor(uri, "rw")?.close()
-        true
-    } catch (e: Exception) {
-        false
+    /**
+     * Whether a save into [uri] is worth trying.
+     * The real save writes with an output stream first and only falls back to a read-write
+     * file descriptor. Several file apps (Samsung My Files, some Downloads / cloud providers)
+     * allow that stream but reject mode "rw", so probing only "rw" marked writable files as
+     * read-only. A missing write grant, or a document flagged virtual / not writable, is the
+     * real read-only case: new strokes are then dropped and never stored.
+     */
+    private fun canWrite(uri: Uri): Boolean {
+        if (uri.scheme == "file") return File(uri.path ?: return false).canWrite()
+        if (tryOpenRw(uri)) return true
+        if (documentAllowsWrite(uri) == false) return false
+        return hasWriteGrant(uri)
+    }
+
+    /** Opens [uri] read-write. False = refused, null = failed for a reason worth one retry. */
+    private fun tryOpenRw(uri: Uri): Boolean {
+        fun once(): Boolean? = try {
+            val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return false
+            pfd.close()
+            true
+        } catch (e: SecurityException) {
+            false
+        } catch (e: Exception) {
+            null
+        }
+        val first = once()
+        if (first != null) return first
+        try {
+            Thread.sleep(100)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return once() == true
+    }
+
+    /** null = not a document URI (or flags unknown). false = virtual or not writable. */
+    private fun documentAllowsWrite(uri: Uri): Boolean? {
+        if (!DocumentsContract.isDocumentUri(this, uri)) return null
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null, null, null
+            )?.use { c ->
+                if (!c.moveToFirst() || c.isNull(0)) return null
+                val flags = c.getInt(0)
+                if (flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT != 0) return false
+                flags and DocumentsContract.Document.FLAG_SUPPORTS_WRITE != 0
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun hasWriteGrant(uri: Uri): Boolean {
+        if (checkUriPermission(
+                uri,
+                android.os.Process.myPid(),
+                android.os.Process.myUid(),
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return true
+        return contentResolver.persistedUriPermissions.any { it.isWritePermission && it.uri == uri }
     }
 
     private fun queryName(uri: Uri): String {
@@ -2416,11 +2475,12 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
         val toc = fromPdf?.outline ?: emptyList()
         AnnotationStorage.saveToc(applicationContext, key, toc)
 
-        // The PDF library can't read this file: keep everything in the app only, never touch the file.
+        // Couldn't parse annotations. Still writable when the file itself can be saved into:
+        // a parse failure is not a read-only file. If the later save fails, the new stroke is dropped.
         if (fromPdf == null) {
             return Opened(
                 doc, copy, side?.pages ?: mutableMapOf(), side?.bookmarks ?: mutableListOf(), toc,
-                writable = false, needsPdfWrite = false, copiedMeta = meta, hadSidecar = true,
+                writable = writable, needsPdfWrite = false, copiedMeta = meta, hadSidecar = true,
                 usedPassword = usedPassword
             )
         }
