@@ -2043,14 +2043,16 @@ class MainActivity : AppCompatActivity(), PdfPageView.Host {
 
     /** Opens [uri] read-write. False = refused, null = failed for a reason worth one retry. */
     private fun tryOpenRw(uri: Uri): Boolean {
-        fun once(): Boolean? = try {
-            val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return false
-            pfd.close()
-            true
-        } catch (e: SecurityException) {
-            false
-        } catch (e: Exception) {
-            null
+        fun once(): Boolean? {
+            return try {
+                val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return false
+                pfd.close()
+                true
+            } catch (e: SecurityException) {
+                false
+            } catch (e: Exception) {
+                null
+            }
         }
         val first = once()
         if (first != null) return first
